@@ -1,0 +1,57 @@
+{
+  "name": "sql-intelligent-autocomplete",
+  "displayName": "SQL Intelligent Autocomplete",
+  "description": "AI-powered SQL autocompletion with schema awareness",
+  "version": "1.0.0",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Other"
+  ],
+  "activationEvents": [
+    "onLanguage:sql"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "sql",
+        "extensions": [
+          ".sql"
+        ]
+      }
+    ],
+    "configuration": {
+      "title": "SQL AI Autocomplete",
+      "properties": {
+        "sql-ai.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Full path to the Python executable (e.g., from your project's .venv)."
+        },
+        "sql-ai.scriptPath": {
+          "type": "string",
+          "default": "",
+          "description": "Full path to the Python backend script (main.py)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run compile && npm run lint",
+    "lint": "eslint src --ext ts"
+  },
+  "devDependencies": {
+    "@types/node": "^18.0.0",
+    "@types/vscode": "^1.75.0",
+    "@typescript-eslint/eslint-plugin": "^5.0.0",
+    "@typescript-eslint/parser": "^5.0.0",
+    "eslint": "^8.0.0",
+    "typescript": "^5.0.0"
+  }
+}
