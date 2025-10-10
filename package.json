@@ -1,6 +1,6 @@
 {
-  "name": "sql-intelligent-autocomplete",
-  "displayName": "SQL Intelligent Autocomplete",
+  "name": "trino-v-fast",
+  "displayName": "Trino V-Fast",
   "description": "AI-powered SQL autocompletion with schema awareness",
   "version": "1.0.0",
   "engines": {

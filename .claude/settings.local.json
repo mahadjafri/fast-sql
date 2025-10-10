@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(mv:*)",
+      "Bash(pytest:*)",
+      "Bash(python -m pytest tests/ --collect-only)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}

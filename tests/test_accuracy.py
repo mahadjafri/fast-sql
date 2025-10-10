@@ -1,7 +1,12 @@
 import pytest
 import json
 import time
-from main import generate_completion # Assuming your script is named main.py
+import sys
+from pathlib import Path
+
+# Add src/backend to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent / 'src' / 'backend'))
+from main import generate_completion
 
 # Define the schema as a data structure for easy validation
 SCHEMA_VALIDATION = {
