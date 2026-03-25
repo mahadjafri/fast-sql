@@ -1,5 +1,5 @@
 # ============================================
-# SQL Intelligent Autocomplete - .gitignore
+# Fast-SQL - .gitignore
 # ============================================
 
 # ============================================
@@ -11,9 +11,15 @@
 .env.test
 .env.production
 .env.*
+!.env.example
 secrets.json
 config.local.json
 .secrets
+
+# ============================================
+# CLAUDE CODE
+# ============================================
+.claude/
 
 # ============================================
 # PYTHON
@@ -117,8 +123,6 @@ logs/
 llm_calls.log
 *.llm.log
 .llm_cache/
-debug.log
-error.log
 
 # ============================================
 # DATABASES
@@ -160,10 +164,6 @@ Desktop.ini
 *.swp
 *.swo
 *.swn
-*~
-
-# PyCharm
-.idea/
 
 # ============================================
 # TEMPORARY & BACKUP FILES

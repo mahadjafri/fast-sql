@@ -1,106 +1,185 @@
 import * as vscode from "vscode";
-import { spawn } from "child_process";
-import * as path from "path";
+import { spawn, ChildProcess } from "child_process";
 
-// Global debounce timer
-let debounceTimer: NodeJS.Timeout | undefined;
-const DEBOUNCE_DELAY = 300; // ms
+// Persistent Python backend process
+let persistentProcess: ChildProcess | null = null;
+let requestCounter = 0;
+const pendingRequests = new Map<string, { resolve: (s: string) => void; reject: (e: Error) => void }>();
+let stdoutBuffer = "";
+
+// Status bar item for subtle in-flight indicator
+let statusBarItem: vscode.StatusBarItem;
+
+function startPythonProcess(context: vscode.ExtensionContext): void {
+  const config = vscode.workspace.getConfiguration("sql-ai");
+  const pythonPath = config.get<string>("pythonPath");
+  const scriptPath = config.get<string>("scriptPath");
+
+  if (!pythonPath || !scriptPath) {
+    console.error("SQL AI: pythonPath or scriptPath not configured.");
+    return;
+  }
+
+  persistentProcess = spawn(pythonPath, [scriptPath]);
+  console.log("SQL AI: Python backend process started.");
+
+  persistentProcess.stdout!.on("data", (data: Buffer) => {
+    stdoutBuffer += data.toString();
+    // Process all complete lines in the buffer
+    let newlineIdx: number;
+    while ((newlineIdx = stdoutBuffer.indexOf("\n")) !== -1) {
+      const line = stdoutBuffer.slice(0, newlineIdx).trim();
+      stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
+      if (!line) continue;
+      try {
+        const parsed = JSON.parse(line) as { requestId: string; suggestion: string };
+        const pending = pendingRequests.get(parsed.requestId);
+        if (pending) {
+          pendingRequests.delete(parsed.requestId);
+          pending.resolve(parsed.suggestion ?? "");
+        }
+      } catch (e) {
+        console.error("SQL AI: Failed to parse backend response line:", line, e);
+      }
+    }
+  });
+
+  persistentProcess.stderr!.on("data", (data: Buffer) => {
+    console.log("SQL AI backend:", data.toString());
+  });
+
+  persistentProcess.on("exit", (code) => {
+    console.warn(`SQL AI: Python process exited with code ${code}. Will respawn on next request.`);
+    persistentProcess = null;
+    // Reject all in-flight requests
+    for (const [, pending] of pendingRequests) {
+      pending.reject(new Error("Python process exited unexpectedly."));
+    }
+    pendingRequests.clear();
+    stdoutBuffer = "";
+  });
+
+  persistentProcess.on("error", (err) => {
+    console.error("SQL AI: Failed to spawn Python process:", err);
+    persistentProcess = null;
+  });
+}
+
+function callPythonBackend(
+  context: vscode.ExtensionContext,
+  textUpToCursor: string,
+  fullText: string,
+  cursorOffset: number,
+  token: vscode.CancellationToken
+): Promise<string> {
+  // Respawn if the process died
+  if (!persistentProcess) {
+    startPythonProcess(context);
+  }
+
+  if (!persistentProcess) {
+    return Promise.reject(new Error("Could not start Python backend process."));
+  }
+
+  const requestId = `req_${++requestCounter}`;
+  const inputLine = JSON.stringify({ requestId, textUpToCursor, fullText, cursorOffset }) + "\n";
+
+  return new Promise((resolve, reject) => {
+    // Per-request timeout
+    const timeoutHandle = setTimeout(() => {
+      if (pendingRequests.has(requestId)) {
+        pendingRequests.delete(requestId);
+        reject(new Error("SQL AI: Request timed out after 20 seconds."));
+      }
+    }, 20000);
+
+    // Clean up timeout when request completes
+    pendingRequests.set(requestId, {
+      resolve: (s) => { clearTimeout(timeoutHandle); resolve(s); },
+      reject: (e) => { clearTimeout(timeoutHandle); reject(e); },
+    });
+
+    // Register cancellation — remove from pending and resolve empty
+    token.onCancellationRequested(() => {
+      if (pendingRequests.has(requestId)) {
+        pendingRequests.delete(requestId);
+        clearTimeout(timeoutHandle);
+        resolve("");
+      }
+    });
+
+    try {
+      persistentProcess!.stdin!.write(inputLine);
+    } catch (e) {
+      pendingRequests.delete(requestId);
+      clearTimeout(timeoutHandle);
+      reject(e);
+    }
+  });
+}
 
 export function activate(context: vscode.ExtensionContext) {
-  console.log(
-    "SQL Autocompletion extension is now active (Alternative Version)"
-  );
+  console.log("SQL AI: Extension activating.");
 
-  const provider = vscode.languages.registerCompletionItemProvider(
+  statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  context.subscriptions.push(statusBarItem);
+
+  // Start the backend process eagerly so first request has no startup delay
+  startPythonProcess(context);
+
+  const provider = vscode.languages.registerInlineCompletionItemProvider(
     { scheme: "file", language: "sql" },
     {
-      async provideCompletionItems(
+      async provideInlineCompletionItems(
         document: vscode.TextDocument,
         position: vscode.Position,
+        _context: vscode.InlineCompletionContext,
         token: vscode.CancellationToken
-      ): Promise<vscode.CompletionItem[]> {
-        console.log("=== provideCompletionItems called (Alternative) ===");
-
-        // Clear any existing debounce timer
-        if (debounceTimer) {
-          clearTimeout(debounceTimer);
+      ): Promise<vscode.InlineCompletionItem[]> {
+        if (token.isCancellationRequested) {
+          return [];
         }
 
-        return new Promise((resolve) => {
-          debounceTimer = setTimeout(async () => {
-            if (token.isCancellationRequested) {
-              console.log("Request cancelled during debounce.");
-              resolve([]);
-              return;
-            }
+        const fullText = document.getText();
+        const cursorOffset = document.offsetAt(position);
+        const textUpToCursor = fullText.substring(0, cursorOffset);
 
-            try {
-              const fullText = document.getText();
-              const cursorOffset = document.offsetAt(position);
-              const textUpToCursor = fullText.substring(0, cursorOffset);
+        // Skip trivially short inputs
+        if (textUpToCursor.trim().length < 2) {
+          return [];
+        }
 
-              // Show loading indicator while the backend processes
-              const suggestion = await vscode.window.withProgress(
-                {
-                  location: vscode.ProgressLocation.Notification,
-                  title: "AI is thinking...",
-                  cancellable: false,
-                },
-                () =>
-                  callPythonBackend(
-                    context,
-                    textUpToCursor,
-                    fullText,
-                    cursorOffset
-                  )
-              );
+        statusBarItem.text = "$(loading~spin) SQL AI";
+        statusBarItem.show();
 
-              console.log(`Raw suggestion from Python: "${suggestion}"`);
+        try {
+          const suggestion = await callPythonBackend(
+            context,
+            textUpToCursor,
+            fullText,
+            cursorOffset,
+            token
+          );
 
-              if (suggestion && suggestion.trim().length > 0) {
-                // Determine the range of the word being typed by the user
-                const wordRange = document.getWordRangeAtPosition(position);
+          if (token.isCancellationRequested || !suggestion || suggestion.trim().length === 0) {
+            return [];
+          }
 
-                // ** THE CRITICAL FIX IS HERE **
-                // The LLM provides the full completed word, so we use it directly.
-                const fullSuggestion = suggestion.trim();
+          const fullSuggestion = suggestion.trim();
 
-                // Create a more detailed CompletionItem
-                const completionItem = new vscode.CompletionItem(
-                  // Use a CompletionItemLabel object for richer display
-                  {
-                    label: fullSuggestion,
-                    detail: " (AI)",
-                    description: "AI-Generated SQL",
-                  },
-                  vscode.CompletionItemKind.Text
-                );
+          // Replace the partial word being typed with the full suggestion
+          const wordRange = document.getWordRangeAtPosition(position);
+          const replaceRange = wordRange
+            ? new vscode.Range(wordRange.start, position)
+            : new vscode.Range(position, position);
 
-                // Tell VS Code what text to use for filtering
-                completionItem.filterText = fullSuggestion;
-
-                // Tell VS Code what text to insert
-                completionItem.insertText = fullSuggestion;
-
-                // Tell VS Code what range of text to replace.
-                // This replaces the entire word the user was typing.
-                completionItem.range = wordRange;
-
-                console.log(
-                  `Created CompletionItem: label='${fullSuggestion}', insertText='${fullSuggestion}'`
-                );
-                resolve([completionItem]);
-              } else {
-                console.log("No valid suggestion returned from Python.");
-                resolve([]);
-              }
-            } catch (error) {
-              console.error("Error getting SQL completion:", error);
-              vscode.window.showErrorMessage(`SQL AI Error: ${error}`);
-              resolve([]);
-            }
-          }, DEBOUNCE_DELAY);
-        });
+          return [new vscode.InlineCompletionItem(fullSuggestion, replaceRange)];
+        } catch (error) {
+          console.error("SQL AI: Error getting completion:", error);
+          return [];
+        } finally {
+          statusBarItem.hide();
+        }
       },
     }
   );
@@ -108,66 +187,10 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(provider);
 }
 
-function callPythonBackend(
-  context: vscode.ExtensionContext,
-  textUpToCursor: string,
-  fullText: string,
-  cursorOffset: number
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const config = vscode.workspace.getConfiguration("sql-ai");
-    const pythonPath = config.get<string>("pythonPath");
-    const scriptPath = config.get<string>("scriptPath");
-
-    if (!pythonPath || !scriptPath) {
-      return reject(
-        new Error("Python path or script path not configured in settings.")
-      );
-    }
-
-    const inputData = JSON.stringify({
-      textUpToCursor,
-      fullText,
-      cursorOffset,
-    });
-
-    const pythonProcess = spawn(pythonPath, [scriptPath]);
-    let outputData = "";
-    let errorData = "";
-
-    pythonProcess.stdout.on("data", (data) => (outputData += data.toString()));
-    pythonProcess.stderr.on("data", (data) => (errorData += data.toString()));
-
-    pythonProcess.on("close", (code) => {
-      console.log(
-        `Python process closed with code ${code}. Stderr: ${errorData}`
-      );
-      if (code !== 0) {
-        return reject(
-          new Error(
-            `Python process exited with code ${code}. Error: ${errorData}`
-          )
-        );
-      }
-      resolve(outputData.trim());
-    });
-
-    pythonProcess.on("error", (err) => reject(err));
-
-    pythonProcess.stdin.write(inputData);
-    pythonProcess.stdin.end();
-
-    // Increased timeout for safety
-    setTimeout(() => {
-      pythonProcess.kill();
-      reject(new Error("Python process timed out after 20 seconds."));
-    }, 20000);
-  });
-}
-
 export function deactivate() {
-  console.log("SQL Autocompletion extension is now deactivated");
-  if (debounceTimer) {
-    clearTimeout(debounceTimer);
+  if (persistentProcess) {
+    persistentProcess.kill();
+    persistentProcess = null;
   }
+  pendingRequests.clear();
 }
